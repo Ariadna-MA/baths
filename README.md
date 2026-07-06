@@ -2,14 +2,82 @@
 
 Sistema de gestão para uma clínica/spa de banhos e tosquias. Permite registar clientes e animais, marcar e gerir agendamentos (criar, reagendar, cancelar, marcar não-comparência, atender), faturar serviços prestados e consultar histórico.
 
-A orquestração dos fluxos críticos (criação de agendamento, ciclo de vida do atendimento, faturação) é feita por processos BPMN no **Camunda 7**; o backend Node/Express expõe a API REST e fala com Postgres via Prisma; o frontend React serve o backoffice.
+O processo de negócio é **modelado em Camunda BPMN em vez de codificado**: 5 diagramas orquestram criação, ciclo de vida (Atender / Cancelar / Não compareceu / Reagendar) e faturação; as regras de ordenação de serviços vivem em **DMN**; a concorrência entre marcações é resolvida com **reservas temporárias com TTL**; e o tratamento de erros distingue **falha técnica** (dispara `boundary event` de notificação) de **conflito de negócio** (devolve o utilizador à selecção com o trabalho preservado). Stack: Node/Express + Prisma + PostgreSQL no backend, React no frontend, Camunda 7 como motor BPM.
 
-## Elementos da equipa
+## Equipa
 
-- Ariadna MA (all rise for the SCRUM_MASTER)
-- Gonçalo Rodrigues as Goncalo-Dias-Rodrigues as devOps_Engineer 
-- Mik3si7va as mik3si7va as tech_Lead
-- Catarina (kitty) Casanova as product_Owner
+| Nome | Papel Scrum | GitHub |
+| --- | --- | --- |
+| Ariadna Matyukhina | Scrum Master · Análise Funcional / QA | [@Ariadna-MA](https://github.com/Ariadna-MA) |
+| Gonçalo Rodrigues | DevOps Engineer | [@Goncalo-Dias-Rodrigues](https://github.com/Goncalo-Dias-Rodrigues) |
+| Miguel Silva | Tech Lead | [@mik3si7va](https://github.com/mik3si7va) |
+| Catarina Casanova | Product Owner | [@ccasanovaa](https://github.com/ccasanovaa) |
+
+> Repositório original da equipa: [github.com/mik3si7va/baths](https://github.com/mik3si7va/baths)
+
+## 🧩 A minha contribuição
+
+Contribuí como **Scrum Master, Analista Funcional e responsável por QA**. As secções abaixo listam o que foi da minha responsabilidade, com ligações directas ao código.
+
+### Modelação de processos (BPMN)
+
+Modelação de **5 diagramas** em Camunda Modeler, cobrindo criação, ciclo de vida e subprocessos partilhados:
+
+**[agendamento.bpmn](camunda/workflows/agendamento.bpmn)** — fluxo completo de criação: selecção de porte, resolução de cliente (registado / não registado), sub-processos partilhados de serviços e opções, criação do agendamento.
+
+![agendamento.bpmn](docs/images/agendamento.png)
+
+**[gestao_agendamento.bpmn](camunda/workflows/gestao_agendamento.bpmn)** — ciclo de vida pós-criação com 4 caminhos: **Atender** (check-in → check-out → faturar → pagar), **Cancelar**, **Não compareceu**, **Reagendar**.
+
+![gestao_agendamento.bpmn](docs/images/gestao_agendamento.png)
+
+**[sub_preparar_servicos.bpmn](camunda/workflows/sub_preparar_servicos.bpmn)** — subprocesso partilhado por criação e reagendamento — funcionário adiciona/remove serviços, sistema calcula duração e valor total.
+
+![sub_preparar_servicos.bpmn](docs/images/sub_preparar_servicos.png)
+
+**[sub_gerar_selecionar_opcao.bpmn](camunda/workflows/sub_gerar_selecionar_opcao.bpmn)** — subprocesso partilhado que gera até 4 opções de agendamento (funcionário/sala/hora), ordena por DMN, o funcionário selecciona, o sistema cria reservas temporárias e valida disponibilidade.
+
+![sub_gerar_selecionar_opcao.bpmn](docs/images/sub_gerar_selecionar_opcao.png)
+
+**[sub_faturar_servicos.bpmn](camunda/workflows/sub_faturar_servicos.bpmn)** — subprocesso partilhado que permite ao funcionário rever/alterar os serviços prestados antes de emitir fatura.
+
+![sub_faturar_servicos.bpmn](docs/images/sub_faturar_servicos.png)
+
+Cada `serviceTask` crítica tem um `boundaryEvent` de **Falha técnica** que dispara notificação e termina o processo de forma controlada — separação explícita entre falha técnica (retry / notificar) e conflito de negócio (recuperação via gateway).
+
+### Regras de decisão (DMN)
+
+[**ordenar_servicos.dmn**](camunda/workflows/ordenar_servicos.dmn) — regra declarativa de ordenação dos serviços dentro de um agendamento. Aceita 4 inputs boolean (combinações banho / tosquia completa / tosquia higiénica / aparar), devolve string com a ordem canónica. **Hit policy UNIQUE** — exactamente uma das 7 regras corresponde a cada combinação; a regra 7 (todos os inputs `false`) devolve string vazia e o worker interpreta como "sem reordenação".
+
+![ordenar_servicos.dmn](docs/images/ordenar_servicos.png)
+
+### Decisões de design — padrão "X porque Y, alternativa Z"
+
+- **TTL de 5 min nas reservas temporárias** ([reservas.js:15](camunda/workers/services/reservas.js#L15)) — se o processo Camunda crashar ou o utilizador abandonar a interface, os slots libertam-se sozinhos via filtro `expiresAt > agora`. Alternativa: cleanup manual → risco de slots reféns de processos órfãos.
+- **Preço congelado no momento da marcação** ([schema.prisma:204-205](backend/prisma/schema.prisma#L204)) — `AgendamentoServico` guarda `precoNoMomento` e `duracaoNoMomento`. Reagendamento e fatura reaproveitam. Protege o cliente contra aumentos entre marcação e atendimento; mantém auditabilidade.
+- **Atomicidade Agendamento + AgendamentoServico** ([agendamentos.js:138](camunda/workers/services/agendamentos.js#L138)) — o worker `criar-agendamento-completo` cria o agendamento e as linhas de serviço numa única transação Prisma. Se qualquer inserção falhar, rollback total — nunca há agendamento sem serviços associados na BD.
+- **Cliente e Animal criados apenas depois de preços e opções apresentados** — no ramo cliente-não-registado, os formulários de dados (BP130 / BP131 no `agendamento.bpmn`) surgem depois dos sub-processos de preparar serviços e gerar opções. Reduz registos órfãos face a criar logo no início do fluxo.
+- **Falha explícita quando falta `RegraPreco`** ([agendamentos.js:59](camunda/workers/services/agendamentos.js#L59)) — se a clínica adicionar um tipo de serviço sem cobrir todos os portes, o sistema falha visivelmente. Alternativa: default silencioso → dados incorrectos na BD sem alerta.
+- **Capacidade multi-ocupação nas salas** ([reservas.js:131-165](camunda/workers/services/reservas.js#L131)) — funcionário é exclusivo; salas com capacidade > 1 (Polivalente cap 3, Tratamentos cap 2) aceitam múltiplas ocupações simultâneas. O scheduler prefere salas especializadas antes da polivalente — mantém a polivalente livre para casos sem alternativa.
+
+### Cenários edge / munição defensiva
+
+- **Recuperação transparente em conflito de negócio** — quando a opção seleccionada colide com outro processo paralelo, o BPMN devolve o utilizador à user task de selecção com dados de cliente / animal / serviços preservados. Sem trabalho perdido.
+- **Faturação idempotente** ([faturacao.js:34-38](camunda/workers/services/faturacao.js#L34)) — se `gerarFatura` for reexecutado (timeout, retry Camunda), devolve a fatura existente em vez de duplicar. Snapshot imutável por princípio.
+- **Notificações best-effort** ([notificacoes.js:106-117](camunda/workers/services/notificacoes.js#L106)) — falhas de SMTP são logadas mas não propagadas. O agendamento não deixa de ser válido por causa de um email.
+- **Estados libertam recursos automaticamente** ([reservas.js:20](camunda/workers/services/reservas.js#L20)) — agendamentos `CANCELADO`, `NAO_COMPARECEU` ou `CONCLUIDO` deixam de bloquear disponibilidade. Nenhum cleanup explícito — basta a mudança de estado.
+- **Housekeeping automático de reservas expiradas** ([_shared.js:29](camunda/workers/workers/reservas/_shared.js#L29)) — após cada agendamento criado, o worker `libertar-reservas-temporarias` limpa expiradas de outros processos. Sem cron dedicado.
+- **Métodos de pagamento validados via enum Prisma** ([faturacao.js:117](camunda/workers/services/faturacao.js#L117)) — validação delegada ao schema (`MetodoPagamentoEnum`). Fonte de verdade única na BD.
+
+### Testes (QA)
+
+- **Integração E2E Camunda ↔ BD** — [`camunda/test-single.mjs`](camunda/test-single.mjs) arranca o motor e exercita end-to-end o fluxo de criação seguido de **um dos 4 caminhos** do ciclo de vida (`ATENDER`, `CANCELAR`, `NAO_COMPARECEU`, `REAGENDAR`). Selecção via constante `GESTAO_ACCAO` no topo do ficheiro. Valida estados, faturação e integridade das reservas ponta a ponta.
+- **Cypress (frontend, salas)** — [`frontend/cypress/e2e/salas.cy.js`](frontend/cypress/e2e/salas.cy.js) — testes E2E de interface para o módulo de gestão de salas.
+- **Jest (backend)** — [`backend/src/__tests__/`](backend/src/__tests__/) — testes de repositório e API para `agendamentos`, `faturas`, `reservas`, `salas` e `solucoes` contra base de dados real.
+- **Jest + Testing Library (frontend)** — [`frontend/src/__tests__/`](frontend/src/__tests__/) — componentes isolados com mocks.
+- **CI** — GitHub Actions corre lint + testes de backend e frontend em cada push / PR ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
+
+
 
 
 ## 🚀 Como correr o projeto
